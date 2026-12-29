@@ -1,3 +1,3 @@
-timezone: America/New_York      # date_ET / time_ET in the CSV files use this
+timezone: America/New_York
 channels: [x, threads, pinterest]
-pinterest_board_id: ""          # fill in after running "pinterest boards"
+pinterest_board_id: "778911766743391347"
