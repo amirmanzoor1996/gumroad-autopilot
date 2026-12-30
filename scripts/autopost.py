@@ -75,6 +75,28 @@ def channel_ids():
     return found
 
 
+def pinterest_boards(org, channel):
+    q = """query($input: ChannelsInput!) { channels(input: $input) { id
+             metadata { ... on PinterestMetadata { boards { id name serviceId } } } } }"""
+    for c in api(q, {"input": {"organizationId": org}})["channels"]:
+        if c["id"] == channel:
+            return (c.get("metadata") or {}).get("boards") or []
+    return []
+
+
+def find_board(boards):
+    """Return the Pinterest board's serviceId (what createPost needs), or None.
+    pinterest_board_id in config.yaml may be empty, a board name, its id or its serviceId."""
+    wanted = str(CFG.get("pinterest_board_id") or "").strip()
+    key = (wanted or "AI Digital Products").lower()
+    for b in boards:
+        if key in (b["serviceId"].lower(), b["id"].lower(), b["name"].lower()):
+            return b["serviceId"]
+    if not wanted and len(boards) == 1:
+        return boards[0]["serviceId"]
+    return None
+
+
 def existing_posts(org, channel):
     q = """query($input: PostsInput!, $after: String) { posts(input: $input, first: 100, after: $after) {
              edges { node { status dueAt } } pageInfo { hasNextPage endCursor } } }"""
@@ -89,7 +111,7 @@ def existing_posts(org, channel):
         after = page["pageInfo"]["endCursor"]
 
 
-def build_input(name, channel, due, i, item, draft):
+def build_input(name, channel, due, i, item, draft, board=None):
     data = {"channelId": channel, "schedulingType": "automatic", "mode": "customScheduled",
             "dueAt": due.strftime("%Y-%m-%dT%H:%M:%S.000Z")}
     if draft:
@@ -100,7 +122,7 @@ def build_input(name, channel, due, i, item, draft):
     base = os.environ.get("MEDIA_BASE_URL", "https://example.invalid").rstrip("/")
     data["text"] = item["text"]
     data["assets"] = [{"image": {"url": f"{base}/pins/{Path(item['image']).name}"}}]
-    data["metadata"] = {"pinterest": {"boardServiceId": str(CFG["pinterest_board_id"]),
+    data["metadata"] = {"pinterest": {"boardServiceId": board or str(CFG.get("pinterest_board_id") or ""),
                                       "title": item["text"][:100], "url": item["link"]}}
     return data
 
@@ -118,16 +140,20 @@ def post(dry, draft):
         if not upcoming or upcoming[-1][0] < NOW + timedelta(days=3):
             print(f"{name}: content runs out soon, add more")
             failed = True
-        if name == "pinterest" and not dry and not CFG.get("pinterest_board_id"):
-            print("pinterest: pinterest_board_id is empty in config.yaml, skipped")
-            failed = True
-            continue
-        taken, queued = set(), 0
+        taken, queued, board = set(), 0, None
         if not dry:
             if service not in ids:
                 print(f"{name}: not connected in Buffer")
                 failed = True
                 continue
+            if name == "pinterest":
+                boards_found = pinterest_boards(*ids[service])
+                board = find_board(boards_found)
+                if not board:
+                    names = ", ".join(b["name"] for b in boards_found) or "none (create one on Pinterest, then refresh the channel in Buffer)"
+                    print(f"pinterest: no matching board. Put one of these names in pinterest_board_id in config.yaml: {names}")
+                    failed = True
+                    continue
             for p in existing_posts(*ids[service]):
                 if p["dueAt"]:
                     taken.add(datetime.fromisoformat(p["dueAt"].replace("Z", "+00:00")).replace(second=0, microsecond=0))
@@ -146,7 +172,7 @@ def post(dry, draft):
                 print(f"{name}: skipped a post, product page not found (publish it): {link}")
                 failed = True
                 continue
-            data = build_input(name, "DRY" if dry else ids[service][1], due, i, item, draft)
+            data = build_input(name, "DRY" if dry else ids[service][1], due, i, item, draft, board)
             if dry:
                 print(name, data["dueAt"], data["text"][:50].replace(chr(10), " "))
             else:
@@ -161,19 +187,12 @@ def post(dry, draft):
 
 
 def boards():
-    """Print the Pinterest boards Buffer knows about (to find pinterest_board_id)."""
-    intro = api('{ __type(name: "PinterestBoard") { fields { name type { kind name ofType { name } } } } }')
-    fields = [f["name"] for f in (intro["__type"] or {}).get("fields", [])
-              if (f["type"]["kind"] == "SCALAR" or (f["type"].get("ofType") or {}).get("name") in ("String", "ID"))]
-    print("PinterestBoard fields:", fields)
-    sel = " ".join(fields) or "__typename"
-    for org in api("{ account { organizations { id } } }")["account"]["organizations"]:
-        q = "query($input: ChannelsInput!) { channels(input: $input) { id service metadata { ... on PinterestMetadata { boards { %s } } } } }" % sel
-        for c in api(q, {"input": {"organizationId": org["id"]}})["channels"]:
-            if c["service"] == "pinterest":
-                print("Pinterest channel", c["id"])
-                for b in (c.get("metadata") or {}).get("boards", []):
-                    print("BOARD:", b)
+    """List the Pinterest boards Buffer can see."""
+    ids = channel_ids()
+    if "pinterest" not in ids:
+        sys.exit("pinterest: not connected in Buffer")
+    for board in pinterest_boards(*ids["pinterest"]):
+        print(f"BOARD: {board['name']}  ->  pinterest_board_id: {board['serviceId']}")
 
 
 if __name__ == "__main__":
